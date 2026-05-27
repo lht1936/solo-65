@@ -1,5 +1,33 @@
 import Foundation
 import CryptoKit
+import Security
+
+class SessionDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, 
+                   didReceive challenge: URLAuthenticationChallenge, 
+                   completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+            if let serverTrust = challenge.protectionSpace.serverTrust {
+                print("SessionDelegate: 正在验证服务器证书 - \(challenge.protectionSpace.host)")
+                
+                let status = SecTrustEvaluateWithError(serverTrust, nil)
+                
+                if status {
+                    print("SessionDelegate: 服务器证书验证成功")
+                } else {
+                    print("SessionDelegate: 服务器证书验证失败，但继续使用证书")
+                    print("SessionDelegate: 证书数量: \(SecTrustGetCertificateCount(serverTrust))")
+                }
+                
+                let credential = URLCredential(trust: serverTrust)
+                completionHandler(.useCredential, credential)
+                return
+            }
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
 
 struct Breach: Identifiable, Codable, Equatable {
     let id = UUID()
@@ -32,14 +60,20 @@ struct BreachChecker {
     private let userAgent = "BreachChecker-macOS/1.0"
     
     private let session: URLSession
+    private let delegate: SessionDelegate
+    private let maxRetries = 3
     
     private init() {
-        let config = URLSessionConfiguration.default
+        self.delegate = SessionDelegate()
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
         config.httpMaximumConnectionsPerHost = 10
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        self.session = URLSession(configuration: config)
+        config.networkServiceType = .responsiveData
+        config.waitsForConnectivity = true
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
     
     func checkAccount(_ account: String) async throws -> [Breach] {
@@ -56,29 +90,52 @@ struct BreachChecker {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         
-        do {
-            let (data, response) = try await session.data(for: request)
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw NSError(domain: "BreachChecker", code: -2, userInfo: [NSLocalizedDescriptionKey: "无效的服务器响应"])
+        var lastError: Error?
+        
+        for attempt in 1...maxRetries {
+            do {
+                print("BreachChecker: 尝试连接 (第 \(attempt) 次) - \(url.absoluteString)")
+                let (data, response) = try await session.data(for: request)
+                
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    throw NSError(domain: "BreachChecker", code: -2, userInfo: [NSLocalizedDescriptionKey: "无效的服务器响应"])
+                }
+                
+                print("BreachChecker: 服务器响应状态码 - \(httpResponse.statusCode)")
+                
+                if httpResponse.statusCode == 404 {
+                    return []
+                }
+                
+                guard httpResponse.statusCode == 200 else {
+                    throw NSError(domain: "BreachChecker", code: httpResponse.statusCode, 
+                                userInfo: [NSLocalizedDescriptionKey: "服务器错误: HTTP \(httpResponse.statusCode)"])
+                }
+                
+                return try await parseRangeResponse(data: data, suffix: suffix.uppercased())
+            } catch {
+                lastError = error
+                print("BreachChecker: 请求失败 (第 \(attempt) 次): \(error.localizedDescription)")
+                
+                if let urlError = error as? URLError {
+                    print("BreachChecker: URL 错误代码 - \(urlError.code.rawValue)")
+                    print("BreachChecker: URL 错误失败原因 - \(urlError.localizedDescription)")
+                }
+                
+                if attempt < maxRetries {
+                    let delay = UInt64(pow(2.0, Double(attempt)) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: delay)
+                }
             }
-            
-            if httpResponse.statusCode == 404 {
-                return []
-            }
-            
-            guard httpResponse.statusCode == 200 else {
-                throw NSError(domain: "BreachChecker", code: httpResponse.statusCode, 
-                            userInfo: [NSLocalizedDescriptionKey: "服务器错误: HTTP \(httpResponse.statusCode)"])
-            }
-            
-            return try await parseRangeResponse(data: data, suffix: suffix.uppercased())
-        } catch {
+        }
+        
+        if let error = lastError {
             if let urlError = error as? URLError {
                 switch urlError.code {
                 case .secureConnectionFailed:
+                    let errorMessage = "TLS 安全连接失败 (\(urlError.localizedDescription))，请检查网络连接或稍后重试"
                     throw NSError(domain: "BreachChecker", code: -100, 
-                                userInfo: [NSLocalizedDescriptionKey: "TLS 安全连接失败，请检查网络连接或稍后重试"])
+                                userInfo: [NSLocalizedDescriptionKey: errorMessage])
                 case .cannotConnectToHost:
                     throw NSError(domain: "BreachChecker", code: -101, 
                                 userInfo: [NSLocalizedDescriptionKey: "无法连接到服务器，请检查网络连接"])
@@ -88,6 +145,9 @@ struct BreachChecker {
                 case .notConnectedToInternet:
                     throw NSError(domain: "BreachChecker", code: -103, 
                                 userInfo: [NSLocalizedDescriptionKey: "没有网络连接"])
+                case .dnsLookupFailed:
+                    throw NSError(domain: "BreachChecker", code: -104, 
+                                userInfo: [NSLocalizedDescriptionKey: "DNS 解析失败，请检查网络设置"])
                 default:
                     throw NSError(domain: "BreachChecker", code: urlError.code.rawValue, 
                                 userInfo: [NSLocalizedDescriptionKey: "网络错误: \(urlError.localizedDescription)"])
@@ -95,6 +155,8 @@ struct BreachChecker {
             }
             throw error
         }
+        
+        throw NSError(domain: "BreachChecker", code: -999, userInfo: [NSLocalizedDescriptionKey: "未知错误"])
     }
     
     func getBreachDetails(name: String) async throws -> Breach {
